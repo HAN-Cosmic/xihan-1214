@@ -28,6 +28,29 @@ function photoTex(file, full, onload) {
   const t = loader.load((full ? "assets/photos/" : "assets/photos/thumbs/") + file, (tx) => onload && onload(tx));
   t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t;
 }
+/* Full-size photos: one shared texture per file. Fetched once, retried once on a
+   network error, uploaded to the GPU ahead of time, and freed when the roll closes. */
+const fullCache = new Map();   // file -> Promise<Texture | null>
+function loadFull(file) {
+  if (fullCache.has(file)) return fullCache.get(file);
+  const url = "assets/photos/" + file;
+  const p = new Promise((res) => {
+    const attempt = (left) => loader.load(url, (tx) => {
+      tx.colorSpace = THREE.SRGBColorSpace; tx.anisotropy = 4;
+      try { S.renderer.initTexture(tx); } catch (e) { /* uploads on first draw instead */ }
+      res(tx);
+    }, undefined, () => (left > 0 ? setTimeout(() => attempt(left - 1), 800) : res(null)));
+    attempt(1);
+  });
+  fullCache.set(file, p);
+  p.then((tx) => { if (!tx && fullCache.get(file) === p) fullCache.delete(file); });   // a later press can try again
+  return p;
+}
+// warm the whole roll in the background, one at a time so the first frames arrive first
+function preloadFull(frames) { frames.reduce((chain, f) => chain.then(() => loadFull(f.file)), Promise.resolve()); }
+function releaseFull(frames) {
+  for (const f of frames) { const p = fullCache.get(f.file); if (!p) continue; fullCache.delete(f.file); p.then((tx) => tx && tx.dispose()); }
+}
 /* photo material that can be a colour negative (uDev 0) or a print (uDev 1) */
 function devMaterial(tex, clip) {
   const m = new THREE.MeshBasicMaterial({ map: tex, clippingPlanes: clip || null });
@@ -226,7 +249,8 @@ function holdUp(k) {
   card.add(border, photo); scene.add(card);
   const size = (a) => { const h = HOLD_H, w = h * a; photo.scale.set(w, h, 1); border.scale.set(w + .16, h + .34, 1); };
   size(.75);
-  photoTex(f.file, true, (tx) => { mat.map = tx; mat.needsUpdate = true; size(tx.image.width / tx.image.height); });
+  const m0 = mode;
+  loadFull(f.file).then((tx) => { if (!tx || mode !== m0 || !m0.held || m0.held.card !== card) return; mat.map = tx; mat.needsUpdate = true; size(tx.image.width / tx.image.height); });
   const glow = new THREE.Mesh(new THREE.PlaneGeometry(5.5, 5.5), new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
   glow.position.set(HOLD.x + .1, HOLD.y + .15, HOLD.z - 1.2); scene.add(glow);
   cell.photo.visible = false;
@@ -280,17 +304,34 @@ function buildViewer() {
   pivot.rotation.x = 0; scene.add(g);
   return { g, body, lever: pivot, ball, shot, back };
 }
+// the strip's thumbnail, uncropped, so the viewer has something to show the moment the lever drops
+function thumbFor(k) {
+  const m = mode, src = m.strip.cells[k].mat.map;
+  if (!src || !src.image) return null;
+  m.thumbs = m.thumbs || [];
+  if (!m.thumbs[k]) { const t = src.clone(); t.repeat.set(1, 1); t.offset.set(0, 0); t.needsUpdate = true; m.thumbs[k] = t; }
+  return m.thumbs[k];
+}
 function showShot(k, instant) {
-  const v = mode.viewer, f = mode.roll.frames[k];
-  v.fade = 0; v.target = k;
-  const apply = (tx) => {
-    if (v.target !== k || !mode || mode.kind !== 2) return;
+  const v = mode.viewer, m = mode, f = m.roll.frames[k];
+  v.target = k;
+  const setMap = (tx) => {
     const a = tx.image.width / tx.image.height; let w = WIN_W, h = WIN_W / a; if (h > WIN_H) { h = WIN_H; w = WIN_H * a; }
-    v.shot.material.dispose(); v.shot.material = new THREE.MeshBasicMaterial({ map: tx, color: new THREE.Color(0, 0, 0) });
-    v.shot.scale.set(w, h, 1); v.shot.visible = true; v.fadeIn = true;
+    if (v.shot.material.map !== tx) { v.shot.material.map = tx; v.shot.material.needsUpdate = true; }
+    v.shot.scale.set(w, h, 1);
   };
-  v.fadeIn = false;
-  setTimeout(() => photoTex(f.file, true, apply), instant || REDUCED ? 0 : 90);
+  const reveal = (tx) => { setMap(tx); v.fade = 0; v.shot.material.color.setScalar(0); v.shot.visible = true; v.fadeIn = true; };
+  setTimeout(() => {
+    if (mode !== m || v.target !== k) return;
+    let shown = false;
+    const full = fullCache.get(f.file);
+    const thumb = thumbFor(k);
+    if (thumb) { reveal(thumb); shown = true; }
+    (full || loadFull(f.file)).then((tx) => {
+      if (mode !== m || v.target !== k || !tx) return;
+      if (shown) setMap(tx); else reveal(tx);   // swap in place, no second fade
+    });
+  }, instant || REDUCED ? 0 : 90);
 }
 function press() {
   const v = mode.viewer; if (v.leverT > 0 && v.leverT < .35) return;
@@ -337,6 +378,7 @@ function open(d) {
     strip.silent = true; strip.Lt = MX - AX + LEAD - CELL_W * .5;
     setTimeout(() => { if (mode && mode.kind === 2) ann.classList.add("show"); }, REDUCED ? 0 : 900);
   }
+  if (kind > 0) preloadFull(cr.frames);
   hint.textContent = HINTS[kind];
   caption(`ROLL 0${d.i + 1}　·　${d.year}　·　${d.name}`, "");
 }
@@ -345,7 +387,11 @@ function close(now) {
   cap.classList.remove("show"); ann.classList.remove("show"); hint.textContent = "挑一卷"; canvas.style.cursor = "default";
   if (m.held) { scene.remove(m.held.card, m.held.glow); }
   m.strip.silent = false; m.strip.rate = 9; m.strip.Lt = 0;           // the film winds back in
-  const done = () => { m.strip.dispose(); if (m.viewer) scene.remove(m.viewer.g); };
+  const done = () => {
+    m.strip.dispose(); if (m.viewer) { scene.remove(m.viewer.g); m.viewer.shot.material.dispose(); }
+    (m.thumbs || []).forEach((t) => t && t.dispose());
+    if (m.kind > 0) releaseFull(m.roll.frames);   // the browser's HTTP cache keeps re-opening fast
+  };
   if (now || REDUCED) done(); else { closing.push(m); setTimeout(() => { closing.splice(closing.indexOf(m), 1); done(); }, 700); }
 }
 const closing = [];
