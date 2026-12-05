@@ -427,7 +427,24 @@ addEventListener("keydown", (e) => {
     if (mode.kind === 0) develop(k); else holdUp(k);
   }
 });
+/* one mesh per material variant the rolls use, for the shader warm-up in scene2.js */
+function warmMeshes() {
+  const c = document.createElement("canvas"); c.width = c.height = 4;
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const clip = [new THREE.Plane(new THREE.Vector3(1, 0, 0), 1e4)];
+  const mats = [
+    new THREE.MeshStandardMaterial({ map: tex, transparent: true, roughness: .5, clippingPlanes: clip, side: THREE.DoubleSide }),   // film leader
+    new THREE.MeshStandardMaterial({ map: tex, roughness: .5, clippingPlanes: clip, side: THREE.DoubleSide }),                     // film cell
+    devMaterial(tex, clip), devMaterial(tex),                                                                                     // photo on the strip / held up
+    new THREE.MeshBasicMaterial({ map: tex }),                                                                                    // held-up border, viewer shot
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: .5, blending: THREE.AdditiveBlending, depthWrite: false }),   // glow
+    new THREE.MeshStandardMaterial({ color: "#2c4034", metalness: .45, roughness: .4 }),                                          // viewer body / brass
+    new THREE.MeshBasicMaterial({ color: 0x000000 }),                                                                             // viewer back
+  ];
+  return mats.map((m) => { const o = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), m); o.castShadow = true; return o; });
+}
 DR.scene3 = {
+  warmMeshes,
   busyEscape() { if (mode && mode.held) { putBack(); return true; } return false; },
   state() { return mode ? { kind: mode.kind, held: mode.held ? mode.held.k : null, dir: mode.held ? mode.held.dir : 0, last: mode.lastHeld } : null; },
   // debug / screenshots

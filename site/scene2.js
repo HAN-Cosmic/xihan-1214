@@ -19,9 +19,14 @@ let SEALED_NOTE = "这一卷，等我到墨尔本，我们一起冲洗。"; // p
 /* ---------- renderer ---------- */
 const canvas = $("gl");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
-// phones: render at most 1.5× and use smaller shadow maps — keeps older iPhones cool, hardly visible
+// ?fps shows a frame-rate meter; ?perf=old switches the performance changes below off, to compare
+const QS = new URLSearchParams(location.search), SHOW_FPS = QS.has("fps"), LEGACY = QS.get("perf") === "old";
+// render at most 1.5× (2× under ?perf=old on desktop): ~44% fewer pixels than 2× on a Retina screen, hardly visible.
+// Phones also use smaller shadow maps — keeps older iPhones cool.
 const TOUCH = matchMedia("(pointer: coarse)").matches;
-renderer.setPixelRatio(Math.min(TOUCH ? 1.5 : 2, devicePixelRatio || 1));
+const DPR_MAX = Math.min(TOUCH || !LEGACY ? 1.5 : 2, devicePixelRatio || 1);
+let dpr = DPR_MAX, dprCeil = DPR_MAX;
+renderer.setPixelRatio(dpr);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
@@ -350,7 +355,7 @@ const moving = () => performance.now() - unpickedAt < 450 || rolls.some((g) => g
 const hooks = [];   // per-frame callbacks from scene3.js: fn(dt, k, t)
 let last = performance.now(), t0 = 0;
 function frame(now) {
-  const dt = Math.min(.05, (now - last) / 1000); last = now; t0 += dt;
+  const t1 = performance.now(), raw = (now - last) / 1000, dt = Math.min(.05, raw); last = now; t0 += dt;
   const k = REDUCED ? 1 : 1 - Math.pow(.0015, dt);
   rolls.forEach((g, i) => {
     const u = g.userData;
@@ -407,8 +412,73 @@ function frame(now) {
   runLamps(dt); runMotes(t0);
   spot.intensity = (picked >= 0 ? 230 : 260) * deskLight * (REDUCED ? 1 : 1 + Math.sin(t0 * .9) * .012);
   for (const f of hooks) f(dt, k, t0);
+  markShadows();
   renderer.render(scene, camera);
+  adapt(raw); meter(raw, performance.now() - t1);
   if (active) requestAnimationFrame(frame);
+}
+
+/* ---------- shadows: only re-rendered when something that casts one has moved ----------
+   Each frame we compare the world matrices of the visible shadow casters and lights with the
+   last frame. The desk lamp's shadow is left alone while a room (sheet / tray / wall) has the
+   view: those rooms sit far outside its cone, and nothing on the desk moves meanwhile. */
+// compared against the poses at the last shadow update, with a small tolerance: big moves update
+// every frame, the pencils' slow sway only a few times a second (a shift far too small to see)
+let sig = new Float64Array(2048), cur = new Float64Array(2048), sigN = -1, shadowRoom, shadowUpdates = 0;
+const SHADOW_TOL = 2e-3;
+function markShadows() {
+  if (LEGACY) return;
+  scene.updateMatrixWorld();
+  let n = 0, dirty = false; const lights = [];
+  scene.traverseVisible((o) => {
+    if (!o.castShadow || !(o.isMesh || o.isLight)) return;
+    if (o.isLight) { lights.push(o); if (o.shadow.autoUpdate) o.shadow.autoUpdate = false; }
+    if (n + 16 > cur.length) { const b = new Float64Array(cur.length * 2); b.set(cur); cur = b; const c = new Float64Array(cur.length); c.set(sig); sig = c; }
+    const e = o.matrixWorld.elements;
+    for (let i = 0; i < 16; i++, n++) { cur[n] = e[i]; if (!dirty && Math.abs(sig[n] - e[i]) > SHADOW_TOL) dirty = true; }
+  });
+  const roomChanged = shadowRoom !== room;
+  if (n !== sigN || roomChanged) dirty = true;
+  if (!dirty) return;
+  [sig, cur] = [cur, sig]; sigN = n; shadowRoom = room; shadowUpdates++;
+  for (const L of lights) if (L !== spot || !room || roomChanged) L.shadow.needsUpdate = true;
+}
+
+/* ---------- resolution steps down (and back up) with the measured frame rate ---------- */
+let win = 0, winN = 0, slow = 0, fast = 0, raisedAt = -1e9, sinceStart = 0;
+function setDpr(v) { dpr = v; renderer.setPixelRatio(dpr); resize(); }
+function adapt(raw) {
+  sinceStart += raw;
+  if (LEGACY || sinceStart < 2.5 || raw > .25) return;   // skip the entry and frames after a hidden tab
+  win += raw; winN++;
+  if (win < 1.5) return;
+  const avg = win / winN; win = winN = 0;
+  if (avg > 1 / 45) { slow++; fast = 0; } else if (avg < 1 / 57) { fast++; slow = 0; } else slow = fast = 0;
+  if (slow >= 2 && dpr > 1) {
+    if (performance.now() - raisedAt < 12000) dprCeil = Math.max(1, dpr - .25);   // going up didn't hold: stay below that
+    setDpr(Math.max(1, dpr - .25)); slow = 0;
+  } else if (fast >= 4 && dpr < dprCeil) { setDpr(Math.min(dprCeil, dpr + .25)); raisedAt = performance.now(); fast = 0; }
+}
+
+/* ---------- ?fps meter ---------- */
+let meterEl = null, mT = 0, mN = 0, mWorst = 0, mCpu = 0, mShadow = 0;
+function meter(raw, cpuMs) {
+  if (!SHOW_FPS) return;
+  if (!meterEl) {
+    meterEl = document.createElement("div");
+    meterEl.style.cssText = "position:fixed;right:10px;top:10px;z-index:60;padding:6px 9px;border-radius:6px;background:rgba(0,0,0,.72);color:#e9dcc4;font:11px/1.45 ui-monospace,Menlo,monospace;white-space:pre;pointer-events:none";
+    document.body.appendChild(meterEl);
+  }
+  if (raw > .25) return;
+  mT += raw; mN++; mWorst = Math.max(mWorst, raw); mCpu += cpuMs;
+  if (mT < 1) return;
+  const ups = shadowUpdates - mShadow; mShadow = shadowUpdates;
+  meterEl.textContent = `${(mN / mT).toFixed(0)} fps   worst ${(mWorst * 1000).toFixed(0)} ms\n` +
+    `js ${(mCpu / mN).toFixed(1)} ms/frame\n` +
+    `res ${dpr.toFixed(2)}x  ${canvas.width}×${canvas.height}\n` +
+    `draw ${renderer.info.render.calls}  shadow ${LEGACY ? "every frame" : ups + "/s"}\n` +
+    `programs ${renderer.info.programs.length}${LEGACY ? "  [perf=old]" : ""}`;
+  mT = mN = mWorst = mCpu = 0;
 }
 
 function start() {
@@ -424,6 +494,26 @@ function start() {
 }
 addEventListener("darkroom:rolls", start);
 if (DR.wantRolls) start();
+
+/* ---------- shader warm-up ----------
+   Compiling a material's shader the first time it is drawn stalls that frame (worst on Windows),
+   which is the hitch when a roll is opened. While the envelope is still on screen we draw one
+   frame with every material the rolls use (scene3.js supplies them), so later opens are smooth. */
+function warmUp() {
+  if (LEGACY || warmUp.done) return; warmUp.done = true;
+  const extra = (DR.scene3 && DR.scene3.warmMeshes && DR.scene3.warmMeshes()) || [];
+  const g = new THREE.Group(); g.position.set(0, -40, 0); g.scale.setScalar(.001);   // under the desk, far too small to see
+  extra.forEach((m) => { m.frustumCulled = false; g.add(m); });
+  scene.add(g);
+  scene.traverse((o) => { if (o.isLight && o.shadow) o.shadow.needsUpdate = true; });
+  renderer.render(scene, camera);
+  g.visible = false;   // keep it (unused): disposing the materials would also drop the compiled programs
+}
+if (!LEGACY) {
+  const idle = window.requestIdleCallback || ((f) => setTimeout(f, 600));
+  // scene3.js loads right after this module; give it a moment to register its materials
+  setTimeout(() => idle(warmUp, { timeout: 2500 }), 300);
+}
 renderer.localClippingEnabled = true;
 DR.scene2 = {
   settled: (i) => !(rolls[i].userData.p < 1),
