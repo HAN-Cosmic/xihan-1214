@@ -152,12 +152,12 @@ function snap(L) { return LEAD + Math.round((L - LEAD) / CELL_W) * CELL_W; }
 function clampL(L) { return Math.max(LEAD, Math.min(mode.strip.max, L)); }
 
 canvas.addEventListener("pointerdown", (e) => {
-  if (!mode) return;
+  if (!mode || mode.wait) return;
   Object.assign(drag, { on: true, x0: e.clientX, y0: e.clientY, L0: mode.strip.Lt, t0: performance.now(), moved: false, v: 0, lx: e.clientX, lt: performance.now() });
   canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener("pointermove", (e) => {
-  if (!mode) return;
+  if (!mode || mode.wait) return;
   if (!drag.on) { canvas.style.cursor = hoverCursor(e); return; }
   const dx = e.clientX - drag.x0;
   if (Math.abs(dx) > 6 || Math.abs(e.clientY - drag.y0) > 6) drag.moved = true;
@@ -209,7 +209,7 @@ function tap(e) {
 }
 // the browser's own double-click as well (it knows the system's double-click speed)
 canvas.addEventListener("dblclick", (e) => {
-  if (!mode || !onCanister(e) || cellAt(e) >= 0) return;
+  if (!mode || mode.wait || !onCanister(e) || cellAt(e) >= 0) return;
   canTap = 0; clearTimeout(canTimer); DR.scene2.unpick();
 });
 function onCanister(e) { return !!pick(e, [S.rollMeshes[mode.roll.i]]); }
@@ -369,12 +369,14 @@ function open(d) {
   const roll = { ...d, frames: cr.frames };
   const kind = Math.min(2, d.i);
   const strip = new Strip(roll, cr.frames, kind === 2 ? { z: MZ - .5, curl: .02 } : {});
-  mode = { kind, roll, strip, draggable: kind !== 2, held: null };
+  mode = { kind, roll, strip, draggable: kind !== 2, held: null, wait: !REDUCED };
+  strip.group.visible = REDUCED;
   if (kind === 0) strip.Lt = LEAD;                                   // just the leader sticks out
   if (kind === 1) strip.Lt = LEAD + CELL_W * 3;                      // a few frames already out
   if (kind === 2) {
     mode.viewer = Object.assign(buildViewer(), { c: -1, leverT: 0, fade: 0 });
     mode.lever = mode.viewer.lever; mode.body = mode.viewer.body;
+    if (!REDUCED) { mode.viewer.opening = 0; mode.viewer.g.scale.setScalar(.001); mode.viewer.g.visible = false; }
     strip.silent = true; strip.Lt = MX - AX + LEAD - CELL_W * .5;
     setTimeout(() => { if (mode && mode.kind === 2) ann.classList.add("show"); }, REDUCED ? 0 : 900);
   }
@@ -386,21 +388,27 @@ function close(now) {
   if (!mode) return; const m = mode; mode = null; drag.on = false; clearTimeout(canTimer);
   cap.classList.remove("show"); ann.classList.remove("show"); hint.textContent = "挑一卷"; canvas.style.cursor = "default";
   if (m.held) { scene.remove(m.held.card, m.held.glow); }
-  m.strip.silent = false; m.strip.rate = 9; m.strip.Lt = 0;           // the film winds back in
+  m.strip.silent = false; m.strip.rate = 18; m.strip.Lt = 0;          // the film winds back in, quickly
+  if (m.viewer) m.viewer.closing = 1;                                  // the viewer sinks away instead of hanging over the desk
   const done = () => {
     m.strip.dispose(); if (m.viewer) { scene.remove(m.viewer.g); m.viewer.shot.material.dispose(); }
     (m.thumbs || []).forEach((t) => t && t.dispose());
     if (m.kind > 0) releaseFull(m.roll.frames);   // the browser's HTTP cache keeps re-opening fast
   };
-  if (now || REDUCED) done(); else { closing.push(m); setTimeout(() => { closing.splice(closing.indexOf(m), 1); done(); }, 700); }
+  if (now || REDUCED) done(); else { closing.push(m); setTimeout(() => { closing.splice(closing.indexOf(m), 1); done(); }, 380); }
 }
 const closing = [];
 addEventListener("darkroom:roll-open", (e) => open(e.detail));
 addEventListener("darkroom:roll-close", () => close());
 
 DR.scene2.hooks.push((dt) => {
-  for (const m of closing) m.strip.update(dt);
+  for (const m of closing) {
+    m.strip.update(dt);
+    const v = m.viewer; if (v) { v.closing = Math.max(0, v.closing - dt / .25); v.g.scale.setScalar(Math.max(.001, ease(v.closing))); v.g.visible = v.closing > 0; }
+  }
   if (!mode) return;
+  if (mode.wait && DR.scene2.settled(mode.roll.i)) { mode.wait = false; mode.strip.group.visible = true; if (mode.viewer) mode.viewer.g.visible = true; }
+  const vo = mode.viewer; if (vo && !mode.wait && vo.opening < 1) { vo.opening = Math.min(1, vo.opening + dt / .35); vo.g.scale.setScalar(Math.max(.001, ease(vo.opening))); }
   mode.strip.update(dt);
   if (mode.kind === 1) updateHeld(dt);
   if (mode.kind === 2) updateViewer(dt);
@@ -408,7 +416,7 @@ DR.scene2.hooks.push((dt) => {
 
 /* keyboard: ←/→ move the film or the viewer, Enter/Space acts on the newest frame */
 addEventListener("keydown", (e) => {
-  if (!mode) return;
+  if (!mode || mode.wait) return;
   if (mode.kind === 2) { if (e.key === " " || e.key === "Enter" || e.key === "ArrowRight") { e.preventDefault(); press(); } return; }
   if (mode.held) { if (e.key === " " || e.key === "Enter") { e.preventDefault(); putBack(); } return; }
   if (e.key === "ArrowRight") mode.strip.Lt = clampL(snap(mode.strip.Lt) + CELL_W);

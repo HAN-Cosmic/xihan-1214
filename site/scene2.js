@@ -231,13 +231,14 @@ canvas.addEventListener("pointermove", (e) => {
   const ph = setPtr(e).intersectObjects(PENS.map((p) => p.g), true)[0], pen = ph ? ph.object.userData.pen : null;
   if (pen !== penHover) { penHover = pen; if (pen && pen.t > .95) { pen.wob = 1; DR.sfx && DR.sfx.tick(.35); } }
   if (picked >= 0 || room) return;   // a picked roll is driven by scene3.js
+  if (moving()) { if (hovered >= 0) { hovered = -1; canvas.style.cursor = "default"; $("s2Hover").classList.remove("show"); } return; }
   const i = hit(e); if (i === hovered) return;
   hovered = i; canvas.style.cursor = i >= 0 ? "pointer" : "default"; if (i >= 0 && DR.sfx) DR.sfx.hover();
   const el = $("s2Hover");
   if (i >= 0) { const r = ROLLS[i]; el.textContent = r.sealed ? r.name : `${r.year}　${r.name}`; el.classList.add("show"); } else el.classList.remove("show");
 });
 canvas.addEventListener("click", (e) => {
-  if (!active || picked >= 0 || room) return;
+  if (!active || picked >= 0 || room || moving()) return;
   const i = hit(e); if (i < 0) return;
   if (ROLLS[i].sealed) { sealedNote(i); return; }
   pick(i);
@@ -340,6 +341,8 @@ motes(scene, new THREE.Vector3(.4, 2.4, 1), new THREE.Vector3(9, 4.6, 7));
 const par = { x: 0, y: 0 }, parT = { x: 0, y: 0 }, parV = new THREE.Vector3();
 addEventListener("pointermove", (e) => { parT.x = (e.clientX / innerWidth - .5) * 2; parT.y = -(e.clientY / innerHeight - .5) * 2; }, { passive: true });
 const tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpV = new THREE.Vector3();
+const MOVE_T = .9;   // seconds for a roll to change place
+const moving = () => rolls.some((g) => g.userData.p < .85);   // near enough to rest to be picked again
 const hooks = [];   // per-frame callbacks from scene3.js: fn(dt, k, t)
 let last = performance.now(), t0 = 0;
 function frame(now) {
@@ -349,17 +352,38 @@ function frame(now) {
     const u = g.userData;
     u.lift += ((i === hovered ? 1 : 0) - u.lift) * k;
     u.wiggle = Math.max(0, u.wiggle - dt * .9);
+    const mode = i === picked ? "stand" : picked >= 0 || room ? "away" : "home";
     let pos, rot;
-    if (i === picked) {
+    if (mode === "stand") {
       pos = STAND.clone(); tmpE.set(0, STAND_RY, 0); rot = tmpE.clone();
     } else {
       pos = u.home.p.clone(); pos.y += u.lift * .22;
-      if (picked >= 0 || room) { pos.z -= 11; pos.x = pos.x * 2 + 1; }   // the others roll away into the dark
+      if (mode === "away") { pos.z -= 11; pos.x = pos.x * 2 + 1; }   // the others roll away into the dark
       const w = Math.sin(u.wiggle * 30) * u.wiggle * .12;
       rot = new THREE.Euler(u.home.r.x + w, u.home.r.y + u.lift * .08, u.home.r.z + u.lift * .1);
     }
-    g.position.lerp(pos, k);
-    tmpQ.setFromEuler(rot); g.quaternion.slerp(tmpQ, k);
+    tmpQ.setFromEuler(rot);
+    // a change of place is one timed move from wherever the roll is now (so a quick open/close
+    // never makes it snap), lifted in an arc so the rolls pass over each other instead of through
+    if (mode !== u.mode) {
+      const fromStand = u.mode === "stand";
+      u.from = { p: g.position.clone(), q: g.quaternion.clone() };
+      u.p = u.mode === undefined || REDUCED ? 1 : 0;
+      u.arc = fromStand ? 1.1 : mode === "stand" ? .8 : .2;   // high enough to clear the rolls it passes over
+      // let the film wind back first; a new pick waits until the previous roll has left the stand
+      const standBusy = rolls.some((o) => o !== g && o.position.distanceTo(STAND) < 1.3);
+      u.delay = mode === "stand" ? (standBusy ? .7 : 0) : fromStand ? .28 : mode === "home" ? .12 + i * .05 : i * .04;
+      u.mode = mode;
+    }
+    if (u.p < 1) {
+      if (u.delay > 0) { u.delay -= dt; return; }
+      u.p = Math.min(1, u.p + dt / MOVE_T);
+      const e = u.p < .5 ? 4 * u.p ** 3 : 1 - (-2 * u.p + 2) ** 3 / 2;
+      g.position.lerpVectors(u.from.p, pos, e); g.position.y += Math.sin(Math.PI * e) * u.arc;
+      g.quaternion.slerpQuaternions(u.from.q, tmpQ, e);
+    } else {
+      g.position.lerp(pos, k); g.quaternion.slerp(tmpQ, k);
+    }
   });
   for (const p of PENS) {   // stand up (with a little overshoot), then sway as if just balanced
     if (t0 > p.delay) p.t = Math.min(1, p.t + dt / (REDUCED ? .001 : 1.1));
@@ -398,6 +422,7 @@ addEventListener("darkroom:rolls", start);
 if (DR.wantRolls) start();
 renderer.localClippingEnabled = true;
 DR.scene2 = {
+  settled: (i) => !(rolls[i].userData.p < 1),
   pick, unpick, sealedNote, rolls: ROLLS, enterRoom, fade, lightUp, motes, room: () => room, active: () => active, deskTex,
   three: { THREE, scene, camera, canvas, renderer, spot, rollMeshes: rolls, R, LEN, STAND, ray: setPtr },
   hooks, picked: () => picked,
