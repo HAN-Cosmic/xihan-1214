@@ -261,7 +261,7 @@ function pick(i) {
 function unpick() {
   if (picked < 0) return;
   dispatchEvent(new CustomEvent("darkroom:roll-close", { detail: { i: picked } }));
-  picked = -1; s2.classList.remove("picked"); DR.sfx && (DR.sfx.drop(), REDUCED || DR.sfx.rewind());
+  picked = -1; unpickedAt = performance.now(); s2.classList.remove("picked"); DR.sfx && (DR.sfx.drop(), REDUCED || DR.sfx.rewind());
   camTarget.pos.copy(CAM_HOME.pos); camTarget.look.copy(CAM_HOME.look);
   DR.hud && DR.hud("SCENE 02 — 胶卷");
 }
@@ -342,7 +342,11 @@ const par = { x: 0, y: 0 }, parT = { x: 0, y: 0 }, parV = new THREE.Vector3();
 addEventListener("pointermove", (e) => { parT.x = (e.clientX / innerWidth - .5) * 2; parT.y = -(e.clientY / innerHeight - .5) * 2; }, { passive: true });
 const tmpQ = new THREE.Quaternion(), tmpE = new THREE.Euler(), tmpV = new THREE.Vector3();
 const MOVE_T = .9;   // seconds for a roll to change place
-const moving = () => rolls.some((g) => g.userData.p < .85);   // near enough to rest to be picked again
+// near enough to rest to be picked again. A pick/unpick only starts the move on the next frame,
+// and the click that ends a double-tap on the standing roll lands before that, so also ignore
+// clicks right after a roll is put back (otherwise that same click picks it up again).
+let unpickedAt = -1e9;
+const moving = () => performance.now() - unpickedAt < 450 || rolls.some((g) => g.userData.p < .85);
 const hooks = [];   // per-frame callbacks from scene3.js: fn(dt, k, t)
 let last = performance.now(), t0 = 0;
 function frame(now) {
